@@ -50,7 +50,7 @@ macro_rules! crucible_assert {
         $crate::crucible_assert!($cond, stringify!($cond))
     };
     ($cond:expr, $fmt:expr) => {
-        $crate::crucible_assert_impl($cond, $fmt, file!(), line!(), column!());
+        $crate::crucible_assert_impl($cond, $fmt, file!(), line!(), column!())
     };
     ($cond:expr, $fmt:expr, $($args:tt)*) => {
         if !$cond {
