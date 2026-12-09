@@ -179,9 +179,9 @@ macro_rules! set_async_override {
 
 /// Trivial async executor for use during symbolic execution.
 /// All poll operations must immediately succeed when using this.
-/// 
+///
 /// # Example
-/// 
+///
 /// ```ignore
 /// #[crux::test]
 /// fn example_test() {
