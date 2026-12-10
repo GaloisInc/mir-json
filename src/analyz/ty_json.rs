@@ -260,11 +260,17 @@ pub fn get_fn_def_name<'tcx>(
     defid: DefId,
     args: ty::GenericArgsRef<'tcx>,
 ) -> String {
-    let inst = ty::Instance::try_resolve(
+    let resolved_inst = ty::Instance::try_resolve(
         mir.tcx,
         ty::TypingEnv::fully_monomorphized(),
         defid,
         args,
+    );
+    // Do an extra normalization pass. See Note [Normalizing Instances for
+    // trait default implementations] for why this is necessary.
+    let inst = mir.tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        ty::Unnormalized::new(resolved_inst),
     );
 
     // Compute the mangled name of the monomorphized instance being called.
@@ -279,6 +285,69 @@ pub fn get_fn_def_name<'tcx>(
         def_id_str(mir.tcx, defid)
     }
 }
+
+/*
+Note [Normalizing Instances for trait default implementations]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Code of this shape is surprisingly tricky to handle in mir-json:
+
+  pub trait Foo {
+      type Assoc;
+  }
+
+  impl Foo for u8 {
+      type Assoc = u8;
+  }
+
+
+  pub trait Bar {
+      fn bar() {}
+  }
+
+  // (1)
+  impl<T: Foo> Bar for Result<T, T::Assoc> {
+      // (2)
+  }
+
+
+  pub fn run() {
+      // (3)
+      <Result<u8, u8> as Bar>::bar();
+  }
+
+Specifically, there are three ingredients that the code mode have:
+
+1. A trait impl's `Self` type must mention an associated type. (In the example
+   above, the `Bar` impl for `Result<T, T::Assoc>` mentions `T::Assoc`.)
+
+2. The impl omits a method that was provided by the trait. (In the example
+   above, the `Bar` impl omits the `bar` method.)
+
+3. Something calls the omitted method. (In the example above, `bar` is called
+   from the `run` function.)
+
+Note that mir-json requires fully normalized types: all generic parameters must
+be instantiated, and all associated types must be evaluated away. Code that
+looks like the example above throws a wrinkle in that story, however. Even
+though `<Result<u8, u8> as Bar>::bar()` *appears* to be fully normalized, if
+you attempt to resolve its corresponding `Instance` using the rustc API, the
+`Instance` will have a `Self` type of `Result<u8, <u8 as Foo>::Assoc>`, which
+contains an unevaluated associated type!
+
+We suspect that this occurs because Rust's instance resolution matches
+`Result<u8, u8>` against the `Bar` impl for `Result<T, T::Assoc>` and finds
+that the impl instantiates its generic arguments with `T = u8`. Moreover, it
+notices that `bar` is unimplemented in that impl, so it falls back to the
+trait's default implementation of `bar`. In doing so, it constructs generic
+arguments for that function item by substituting `T = u8` into the impl's head
+`Bar for Result<T, T::Assoc>`, thereby producing the unnormalized type
+`Result<u8, <u8 as Foo>::Assoc>`.
+
+To avoid this pitfall, we follow `Instance` resolution with an explicit
+normalization pass in places that require it. Note that not all resolved
+`Instance`s require this, and doing extra normalization can make things slower,
+so we only do this when absolutely necessary.
+*/
 
 pub fn get_drop_fn_name<'tcx>(
     mir: &mut MirState<'_, 'tcx>,
@@ -436,6 +505,10 @@ impl<'tcx> ToJson<'tcx> for ty::Instance<'tcx> {
                             did,
                             mir.tcx.mk_args(&[ty.into()]),
                         );
+                        // No need to normalize the inst here (as described in
+                        // Note [Normalizing Instances for trait default
+                        // implementations]), since instance resolution for
+                        // clone shims always normalizes the type arguments.
                         let inst = match mb_inst {
                             Ok(Some(inst)) => inst,
                             _ => panic!("failed to resolve instance: {:?}, {:?}", did, ty),
