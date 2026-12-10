@@ -986,7 +986,16 @@ fn init_instances_from_mono_items(ms: &mut MirState) -> io::Result<()> {
     for cgu in parts.codegen_units {
         for mono_item in cgu.items().keys() {
             match *mono_item {
-                MonoItem::Fn(inst) => ms.used.instances.insert(inst.into()),
+                MonoItem::Fn(mono_inst) => {
+                    // Do an extra normalization pass. See Note [Normalizing
+                    // Instances for trait default implementations] in
+                    // src/analyz/ty_json.rs for why this is necessary.
+                    let inst = ms.tcx.normalize_erasing_regions(
+                        ty::TypingEnv::fully_monomorphized(),
+                        ty::Unnormalized::new(mono_inst),
+                    );
+                    ms.used.instances.insert(inst.into())
+                },
                 MonoItem::Static(_) |
                 MonoItem::GlobalAsm(_) => {},
             }
@@ -1044,6 +1053,12 @@ fn init_instances_from_tests(ms: &mut MirState, out: &mut impl JsonOutput) -> io
             .unwrap_or_else(|| {
                 panic!("ambiguous Instance::resolve for find test function {:?}?", def_id);
             });
+        // No need to normalize the inst here (as described in Note
+        // [Normalizing Instances for trait default implementations] in
+        // src/analyz/ty_json.rs). This is because we have already checked that
+        // `tcx.generics_of(def_id).count()` is zero above, so by this point we
+        // know that the function's generic argument list must be empty, and
+        // thus it cannot contain any unnormalized types.
 
         ms.used.instances.insert(inst.into());
         out.add_root(inst_id_str(tcx, inst), is_test)?;
