@@ -1916,66 +1916,62 @@ fn try_render_ref_opty<'tcx>(
         }))
     }
 
-    if !is_mut {
-        fn do_slice<'tcx>(
-            icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
-            d: &MPlaceTy<'tcx>,
-            def_id_json: serde_json::Value,
-        ) -> serde_json::Value {
-            // `<MPlaceTy as Projectable>::len` asserts that the input must have `Slice` or
-            // `Str` type.  However, the implementation it uses works fine on `CStr` too, so we
-            // copy-paste the code here.
+    let meta_ty = op_ty.layout.ty.pointee_metadata_ty_or_projection(tcx);
+    // `meta_ty` may be `<T as Pointee>::Metadata` in some cases.  But `T` is always non-generic,
+    // so we can normalize away the projection.
+    let meta_ty = tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        ty::Unnormalized::new(meta_ty),
+    );
+    let dyn_metadata_def_id = tcx.require_lang_item(LangItem::DynMetadata, DUMMY_SP);
+    match *meta_ty.kind() {
+        ty::TyKind::Tuple(tys) if tys.len() == 0 => {
+            // Unit / no metadata.
+            Ok(json!({
+                "kind": "static_ref",
+                "def_id": def_id_json,
+            }))
+        },
+        ty::TyKind::Uint(ty::UintTy::Usize) => {
+            // Slice/str length metadata.
             let len = d.meta().unwrap_meta().to_target_usize(icx).unwrap();
-            json!({
+            Ok(json!({
                 "kind": "slice",
                 "def_id": def_id_json,
                 "len": len
-            })
-        }
-
-        // Special cases for references to unsized types. Currently, the
-        // following are supported:
-        //
-        // * String slices (&str and &CStr)
-        // * Array slices (&[T])
-        // * Trait objects (&dyn Trait)
-        //
-        // These special cases and the ones in make_allocation_body above should be kept in sync.
-        match *d.layout.ty.kind() {
-            ty::TyKind::Str | ty::TyKind::Slice(_) =>
-                return Ok(do_slice(icx, &d, def_id_json)),
-            ty::TyKind::Adt(adt_def, _) if tcx.is_lang_item(adt_def.did(), LangItem::CStr) =>
-                return Ok(do_slice(icx, &d, def_id_json)),
-            ty::TyKind::Dynamic(ref preds, _) => {
-                let self_ty = unpack_dyn_ty(icx, &d, preds).unwrap();
-                let vtable_desc = preds.principal().map(|pred| pred.with_self_ty(tcx, self_ty));
-                match vtable_desc {
-                    Some(vtable_desc) => {
-                        mir.used.vtables.insert(vtable_desc);
-                        let ti = TraitInst::from_dynamic_predicates(tcx, preds);
-                        return Ok(json!({
-                            "kind": "trait_object",
-                            "def_id": def_id_json,
-                            "trait_id": trait_inst_id_str(tcx, &ti),
-                            "vtable": vtable_name(mir, vtable_desc),
-                        }))
-                    },
-                    None =>
-                        // If there is no principal trait bound, then all of
-                        // the trait bounds are auto traits. We do not
-                        // currently support computing vtables for these sorts
-                        // of trait objects (see #239).
-                        return Err(RenderErr::Unsupported)
-                }
-            },
-            _ => (),
-        }
+            }))
+        },
+        ty::TyKind::Adt(adt, args) if adt.did() == dyn_metadata_def_id => {
+            // Dyn vtable metadata.  The metadata for `dyn Trait` is `DynMetadata<dyn Trait>`, so
+            // we can get `dyn Trait` from the ADT's argument list.
+            let dyn_ty = args.type_at(0);
+            let preds = match *dyn_ty.kind() {
+                ty::TyKind::Dynamic(preds, _) => preds,
+                _ => return Err(RenderErr::Unsupported),
+            };
+            let self_ty = unpack_dyn_ty(icx, &d, preds).unwrap();
+            let vtable_desc = preds.principal().map(|pred| pred.with_self_ty(tcx, self_ty));
+            match vtable_desc {
+                Some(vtable_desc) => {
+                    mir.used.vtables.insert(vtable_desc);
+                    let ti = TraitInst::from_dynamic_predicates(tcx, preds);
+                    return Ok(json!({
+                        "kind": "trait_object",
+                        "def_id": def_id_json,
+                        "trait_id": trait_inst_id_str(tcx, &ti),
+                        "vtable": vtable_name(mir, vtable_desc),
+                    }))
+                },
+                None =>
+                    // If there is no principal trait bound, then all of
+                    // the trait bounds are auto traits. We do not
+                    // currently support computing vtables for these sorts
+                    // of trait objects (see #239).
+                    return Err(RenderErr::Unsupported)
+            }
+        },
+        _ => Err(RenderErr::Unsupported),
     }
-
-    return Ok(json!({
-        "kind": "static_ref",
-        "def_id": def_id_json,
-    }));
 }
 
 /// Evaluate a static's initializer and render it as a complete
