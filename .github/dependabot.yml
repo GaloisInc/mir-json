@@ -13,3 +13,12 @@ updates:
       # much more likely to be backwards-compatible than major updates.
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+    groups:
+      # Batch multiple minor/patch updates into a single PR to minimize CI
+      # churn.
+      cargo-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
