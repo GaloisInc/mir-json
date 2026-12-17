@@ -1731,11 +1731,15 @@ fn make_allocation_body<'tcx>(
     let mpty: MPlaceTy = d.offset_with_meta(Size::ZERO, OffsetMode::Inbounds, d.meta(), rlayout, icx).unwrap();
     let rendered = render_opty(mir, icx, &mpty.into());
 
+    // Get size if possible.  This will be `None` if an extern type is involved.
+    let opt_size = icx.size_and_align_of_val(d).unwrap().map(|(size, _align)| size.bytes());
+
     json!({
         "kind": "constant",
         "mutable": is_mut,
         "ty": rty.to_json(mir),
         "rendered": rendered,
+        "size": opt_size,
     })
 }
 
