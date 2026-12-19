@@ -1428,6 +1428,13 @@ fn scalar_const<T: ToString>(tag: &str, size: Size, bits: T) -> serde_json::Valu
     })
 }
 
+/// Convert an `OpTy` to a rendered constant expression.
+///
+/// This works for any `MetaSized` type, which includes all `Sized` types as well as types whose
+/// size is determined by pointer metadata (slice, dyn, custom DSTs).  The `OpTy` includes the
+/// metadata needed to compute the size of dynamically-sized types.  The rendered output for a DST
+/// will usually be the same as the underlying sized type.  The exception is custom DSTs, for which
+/// there might not be any valid sized type; for these, we emit the fields as an untyped aggregate.
 pub fn try_render_opty<'tcx>(
     mir: &mut MirState<'_, 'tcx>,
     icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
@@ -1562,31 +1569,38 @@ pub fn try_render_opty<'tcx>(
         // `Foreign` probably can't occur here, since it's unsized
         ty::TyKind::Foreign(_) => return Err(RenderErr::Unsupported),
 
-        // The three cases below won't be reachable most of the time, as they
-        // are unsized. It is possible to encounter them when translating a
-        // constant, custom DST, however. We do not yet have a good story for
-        // handling these in the constant-evaluation machinery, so we currently
-        // leave these as unsupported.
-        // See https://github.com/GaloisInc/mir-json/issues/210.
-        ty::TyKind::Str => return Err(RenderErr::Unsupported),
-        ty::TyKind::Slice(_) => return Err(RenderErr::Unsupported),
-        ty::TyKind::Dynamic(_, _) => return Err(RenderErr::Unsupported),
-
-        ty::TyKind::Array(ety, sz) => {
-            let sz = get_const_usize(tcx, sz);
-            let mut vals = Vec::with_capacity(sz);
-            let mut iter = check_mismatch(icx.project_array_fields(op_ty))?;
-            while let Some((_, field)) = iter.next(icx).unwrap() {
-                let f_json = try_render_opty(mir, icx, &field)?;
-                vals.push(f_json);
+        ty::TyKind::Str => {
+            try_render_array_as_strbody(mir, icx, op_ty)?
+        },
+        ty::TyKind::Slice(ety) => {
+            if matches!(ety.kind(), ty::TyKind::Uint(ty::UintTy::U8)) {
+                try_render_array_as_strbody(mir, icx, op_ty)?
+            } else {
+                try_render_array(mir, icx, op_ty, ety)?
             }
-
+        },
+        ty::TyKind::Dynamic(preds, _) => {
+            let concrete_ty = check_mismatch(unpack_dyn_ty(icx, op_ty, preds))?;
+            let layout = icx.layout_of(concrete_ty).unwrap();
+            // This is a kind of transmute, from a place with unsized type and metadata to
+            // a place with sized type and no metadata.
+            let concrete_op_ty = check_mismatch(op_ty.offset_with_meta(
+                Size::ZERO,
+                OffsetMode::Wrapping,
+                MemPlaceMeta::None,
+                layout,
+                icx,
+            ))?;
+            let val = try_render_opty(mir, icx, &concrete_op_ty)?;
             json!({
-                "kind": "array",
-                "element_ty": ety.to_json(mir),
-                "elements": vals
+                "kind": "dyn",
+                "val": val,
+                "ty": concrete_ty.to_json(mir),
             })
+        },
 
+        ty::TyKind::Array(ety, _) => {
+            try_render_array(mir, icx, op_ty, ety)?
         }
 
         // similar to ref in some ways
@@ -1712,107 +1726,21 @@ fn make_allocation_body<'tcx>(
 ) -> serde_json::Value {
     let tcx = mir.tcx;
 
-    fn do_default<'tcx>(
-        mir: &mut MirState<'_, 'tcx>,
-        icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
-        d: &MPlaceTy<'tcx>,
-        is_mut: bool,
-    ) -> serde_json::Value {
-        let rty = d.layout.ty;
-        let rlayout = mir.tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(rty)).unwrap();
-        let mpty: MPlaceTy = d.offset_with_meta(Size::ZERO, OffsetMode::Inbounds, d.meta(), rlayout, icx).unwrap();
-        let rendered = render_opty(mir, icx, &mpty.into());
+    let rty = d.layout.ty;
+    let rlayout = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(rty)).unwrap();
+    let mpty: MPlaceTy = d.offset_with_meta(Size::ZERO, OffsetMode::Inbounds, d.meta(), rlayout, icx).unwrap();
+    let rendered = render_opty(mir, icx, &mpty.into());
 
-        json!({
-            "kind": "constant",
-            "mutable": is_mut,
-            "ty": rty.to_json(mir),
-            "rendered": rendered,
-        })
-    }
+    // Get size if possible.  This will be `None` if an extern type is involved.
+    let opt_size = icx.size_and_align_of_val(d).unwrap().map(|(size, _align)| size.bytes());
 
-    if !is_mut {
-        /// Common logic for emitting `"kind": "strbody"` constants, shared by the `str` and `CStr`
-        /// cases.
-        fn do_strbody<'tcx>(
-            mir: &mut MirState<'_, 'tcx>,
-            icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
-            d: &MPlaceTy<'tcx>,
-            len: u64,
-        ) -> serde_json::Value {
-            let tcx = mir.tcx;
-            let mem = icx
-                .read_bytes_ptr_strip_provenance(d.ptr(), Size::from_bytes(len))
-                .unwrap();
-            // corresponding array type for contents
-            let elem_ty = tcx.mk_ty_from_kind(ty::TyKind::Uint(ty::UintTy::U8));
-            let aty = ty::Ty::new_array(tcx, elem_ty, len);
-            let rendered = json!({
-                "kind": "strbody",
-                "elements": mem,
-                "len": len
-            });
-            json!({
-                "kind": "constant",
-                "mutable": false,
-                "ty": aty.to_json(mir),
-                "rendered": rendered,
-            })
-        }
-
-        match *d.layout.ty.kind() {
-            // Special cases for references to unsized types. Currently, the
-            // following are supported:
-            //
-            // * String slices (&str and &CStr)
-            // * Array slices (&[T])
-            // * Trait objects (&dyn Trait)
-            //
-            // These special cases and the ones in try_render_ref_opty below
-            // should be kept in sync.
-            ty::TyKind::Str => {
-                let len = d.len(icx).unwrap();
-                return do_strbody(mir, icx, d, len);
-            },
-            ty::TyKind::Adt(adt_def, _) if tcx.is_lang_item(adt_def.did(), LangItem::CStr) => {
-                // `<MPlaceTy as Projectable>::len` asserts that the input must have `Slice` or
-                // `Str` type.  However, the implementation it uses works fine on `CStr` too, so we
-                // copy-paste the code here.
-                let len = d.meta().unwrap_meta().to_target_usize(icx).unwrap();
-                return do_strbody(mir, icx, d, len);
-            },
-            ty::TyKind::Slice(slice_ty) => {
-                let slice_len = d.len(icx).unwrap();
-                let mut elt_values = Vec::with_capacity(slice_len as usize);
-                for idx in 0..slice_len {
-                    let elt = icx.project_index(&d.clone().into(), idx).unwrap();
-                    elt_values.push(render_opty(mir, icx, &elt));
-                }
-                // corresponding array type for contents
-                let aty = ty::Ty::new_array(tcx, slice_ty, slice_len);
-                let rendered = json!({
-                    // this can now be the same as an ordinary array
-                    "kind": "array",
-                    "elements": elt_values,
-                    "len": slice_len
-                });
-                return json!({
-                    "kind": "constant",
-                    "mutable": false,
-                    "ty": aty.to_json(mir),
-                    "rendered": rendered,
-                });
-            },
-            ty::TyKind::Dynamic(ref preds, _) => {
-                let unpacked_d = unpack_dyn_place(icx, d, preds).unwrap();
-                return do_default(mir, icx, &unpacked_d, false);
-            },
-            _ => ()
-        }
-    }
-
-    // Default case
-    return do_default(mir, icx, d, is_mut);
+    json!({
+        "kind": "constant",
+        "mutable": is_mut,
+        "ty": rty.to_json(mir),
+        "rendered": rendered,
+        "size": opt_size,
+    })
 }
 
 /// Look up an anonymous allocation in the intern table, rendering and
@@ -1916,66 +1844,101 @@ fn try_render_ref_opty<'tcx>(
         }))
     }
 
-    if !is_mut {
-        fn do_slice<'tcx>(
-            icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
-            d: &MPlaceTy<'tcx>,
-            def_id_json: serde_json::Value,
-        ) -> serde_json::Value {
-            // `<MPlaceTy as Projectable>::len` asserts that the input must have `Slice` or
-            // `Str` type.  However, the implementation it uses works fine on `CStr` too, so we
-            // copy-paste the code here.
+    let meta_ty = op_ty.layout.ty.pointee_metadata_ty_or_projection(tcx);
+    // `meta_ty` may be `<T as Pointee>::Metadata` in some cases.  But `T` is always non-generic,
+    // so we can normalize away the projection.
+    let meta_ty = tcx.normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        ty::Unnormalized::new(meta_ty),
+    );
+    let dyn_metadata_def_id = tcx.require_lang_item(LangItem::DynMetadata, DUMMY_SP);
+    match *meta_ty.kind() {
+        ty::TyKind::Tuple(tys) if tys.len() == 0 => {
+            // Unit / no metadata.
+            Ok(json!({
+                "kind": "static_ref",
+                "def_id": def_id_json,
+            }))
+        },
+        ty::TyKind::Uint(ty::UintTy::Usize) => {
+            // Slice/str length metadata.
             let len = d.meta().unwrap_meta().to_target_usize(icx).unwrap();
-            json!({
+            Ok(json!({
                 "kind": "slice",
                 "def_id": def_id_json,
                 "len": len
-            })
-        }
-
-        // Special cases for references to unsized types. Currently, the
-        // following are supported:
-        //
-        // * String slices (&str and &CStr)
-        // * Array slices (&[T])
-        // * Trait objects (&dyn Trait)
-        //
-        // These special cases and the ones in make_allocation_body above should be kept in sync.
-        match *d.layout.ty.kind() {
-            ty::TyKind::Str | ty::TyKind::Slice(_) =>
-                return Ok(do_slice(icx, &d, def_id_json)),
-            ty::TyKind::Adt(adt_def, _) if tcx.is_lang_item(adt_def.did(), LangItem::CStr) =>
-                return Ok(do_slice(icx, &d, def_id_json)),
-            ty::TyKind::Dynamic(ref preds, _) => {
-                let self_ty = unpack_dyn_ty(icx, &d, preds).unwrap();
-                let vtable_desc = preds.principal().map(|pred| pred.with_self_ty(tcx, self_ty));
-                match vtable_desc {
-                    Some(vtable_desc) => {
-                        mir.used.vtables.insert(vtable_desc);
-                        let ti = TraitInst::from_dynamic_predicates(tcx, preds);
-                        return Ok(json!({
-                            "kind": "trait_object",
-                            "def_id": def_id_json,
-                            "trait_id": trait_inst_id_str(tcx, &ti),
-                            "vtable": vtable_name(mir, vtable_desc),
-                        }))
-                    },
-                    None =>
-                        // If there is no principal trait bound, then all of
-                        // the trait bounds are auto traits. We do not
-                        // currently support computing vtables for these sorts
-                        // of trait objects (see #239).
-                        return Err(RenderErr::Unsupported)
-                }
-            },
-            _ => (),
-        }
+            }))
+        },
+        ty::TyKind::Adt(adt, args) if adt.did() == dyn_metadata_def_id => {
+            // Dyn vtable metadata.  The metadata for `dyn Trait` is `DynMetadata<dyn Trait>`, so
+            // we can get `dyn Trait` from the ADT's argument list.
+            let dyn_ty = args.type_at(0);
+            let preds = match *dyn_ty.kind() {
+                ty::TyKind::Dynamic(preds, _) => preds,
+                _ => return Err(RenderErr::Unsupported),
+            };
+            let self_ty = unpack_dyn_ty(icx, &d, preds).unwrap();
+            let vtable_desc = preds.principal().map(|pred| pred.with_self_ty(tcx, self_ty));
+            match vtable_desc {
+                Some(vtable_desc) => {
+                    mir.used.vtables.insert(vtable_desc);
+                    let ti = TraitInst::from_dynamic_predicates(tcx, preds);
+                    return Ok(json!({
+                        "kind": "trait_object",
+                        "def_id": def_id_json,
+                        "trait_id": trait_inst_id_str(tcx, &ti),
+                        "vtable": vtable_name(mir, vtable_desc),
+                    }))
+                },
+                None =>
+                    // If there is no principal trait bound, then all of
+                    // the trait bounds are auto traits. We do not
+                    // currently support computing vtables for these sorts
+                    // of trait objects (see #239).
+                    return Err(RenderErr::Unsupported)
+            }
+        },
+        _ => Err(RenderErr::Unsupported),
     }
+}
 
-    return Ok(json!({
-        "kind": "static_ref",
-        "def_id": def_id_json,
-    }));
+fn try_render_array<'tcx>(
+    mir: &mut MirState<'_, 'tcx>,
+    icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
+    op_ty: &interpret::OpTy<'tcx>,
+    elem_ty: ty::Ty<'tcx>,
+) -> Partial<serde_json::Value> {
+    let mut vals = Vec::new();
+    let mut iter = check_mismatch(icx.project_array_fields(op_ty))?;
+    while let Some((_, field)) = iter.next(icx).unwrap() {
+        let f_json = try_render_opty(mir, icx, &field)?;
+        vals.push(f_json);
+    }
+    Ok(json!({
+        "kind": "array",
+        "element_ty": elem_ty.to_json(mir),
+        "elements": vals
+    }))
+}
+
+fn try_render_array_as_strbody<'tcx>(
+    _mir: &mut MirState<'_, 'tcx>,
+    icx: &mut interpret::InterpCx<'tcx, RenderConstMachine<'tcx>>,
+    op_ty: &interpret::OpTy<'tcx>,
+) -> Partial<serde_json::Value> {
+    let mut bytes = Vec::new();
+    let mut iter = check_mismatch(icx.project_array_fields(op_ty))?;
+    while let Some((_, field)) = iter.next(icx).unwrap() {
+        let field_imm = check_mismatch(icx.read_immediate(&field))?;
+        let field_scalar = check_mismatch(field_imm.to_scalar_int())?;
+        let field_byte = field_scalar.to_u8();
+        bytes.push(field_byte);
+    }
+    Ok(json!({
+        "kind": "strbody",
+        "elements": bytes,
+        "len": bytes.len(),
+    }))
 }
 
 /// Evaluate a static's initializer and render it as a complete
@@ -2250,41 +2213,19 @@ pub fn eval_mir_constant<'tcx>(
         .unwrap()
 }
 
-// Turn a place with a `dyn Trait` type into the actual dynamic type.
-//
-// This is based on the internals of
-// `rustc_const_eval::interpret::InterpCx::unpack_dyn_trait`.
+/// Turn a place with a `dyn Trait` type into the actual dynamic type.
+///
+/// This is based on the internals of
+/// `rustc_const_eval::interpret::InterpCx::unpack_dyn_trait`.
 fn unpack_dyn_ty<'tcx>(
     icx: &InterpCx<'tcx, RenderConstMachine<'tcx>>,
-    mplace: &MPlaceTy<'tcx>,
+    mplace: &impl interpret::Projectable<'tcx, interpret::CtfeProvenance>,
     expected_trait: &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>,
 ) -> InterpResult<'tcx, ty::Ty<'tcx>> {
     assert!(
-        matches!(mplace.layout.ty.kind(), ty::Dynamic(_, _)),
+        matches!(mplace.layout().ty.kind(), ty::Dynamic(_, _)),
         "`unpack_dyn_ty` only makes sense on `dyn*` types"
     );
     let vtable = mplace.meta().unwrap_meta().to_pointer(icx);
     icx.get_ptr_vtable_ty(vtable, Some(expected_trait))
-}
-
-// Turn a place with a `dyn Trait` type into a place with the actual dynamic
-// type.
-//
-// This is based on `rustc_const_eval::interpret::InterpCx::unpack_dyn_trait`.
-fn unpack_dyn_place<'tcx>(
-    icx: &InterpCx<'tcx, RenderConstMachine<'tcx>>,
-    mplace: &MPlaceTy<'tcx>,
-    expected_trait: &'tcx ty::List<ty::PolyExistentialPredicate<'tcx>>,
-) -> InterpResult<'tcx, MPlaceTy<'tcx>> {
-    let ty = unpack_dyn_ty(icx, mplace, expected_trait)?;
-    // This is a kind of transmute, from a place with unsized type and metadata to
-    // a place with sized type and no metadata.
-    let layout = icx.layout_of(ty)?;
-    mplace.offset_with_meta(
-        Size::ZERO,
-        OffsetMode::Wrapping,
-        MemPlaceMeta::None,
-        layout,
-        icx,
-    )
 }
