@@ -5,7 +5,7 @@
 
 /// The MIR JSON format
 type MIR = {
-  version: 14,
+  version: 15,
   fns: Fn[],
   adts: Adt[],
   statics: Static[],
@@ -196,8 +196,14 @@ type Layout = {
 ///
 /// Both ordinary and thread-local statics are represented uniformly with
 /// `kind: "constant"`.
-type Static =
-    { kind: "constant", name: DefId, ty: Ty, mutable: boolean, rendered: ConstVal }
+type Static = {
+  kind: "constant",
+  name: DefId,
+  ty: Ty,
+  mutable: boolean,
+  rendered: ConstVal,
+  size: number
+}
 
 
 // -----------------------------------------------------------------------------
@@ -295,6 +301,7 @@ type ConstVal =
   | { kind: "coroutine_closure", upvars: ConstVal[] }
   | { kind: "fn_ptr", "def_id": DefId }
   | { kind: "trait_object", def_id: DefId, trait_id: DefId, vtable: DefId }
+  | { kind: "dyn", val: ConstVal, ty: Ty }
   | { kind: "unsupported", debug_val: string }
 
 
